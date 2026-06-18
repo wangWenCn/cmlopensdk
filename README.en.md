@@ -22,6 +22,7 @@ go get github.com/wangWenCn/cmlopensdk
   - `X-Renewed-Token`
   - `X-Renewed-Expires-At`
 - Retries one business request after `401 Unauthorized` by refreshing or logging in again.
+- Exposes RAS/Open API not-ready responses as typed temporary errors so callers can back off instead of treating them as bad credentials.
 
 The SDK does not define your business API schema. Business requests are normal HTTP calls to paths exposed by your Open API service.
 
@@ -217,8 +218,10 @@ The signature is `base64(HMAC-SHA256(seckey, canonicalString))`.
 
 - Login and refresh calls return an error when the HTTP status is not 2xx.
 - Standard response envelopes with non-zero `code` are returned as Go errors.
+- RAS/Open API readiness codes `290506`, `290403`, and `290501` are typed temporary errors. Use helpers such as `IsTemporary(err)` or `IsNotReady(err)` before deciding whether to retry, alert, or mark credentials invalid.
+- If refresh returns a temporary not-ready error while the cached token is still within its observed expiry, the SDK keeps using the current token for business calls and lets the caller retry refresh later.
 - Business calls through `Call` return the raw HTTP status and body. The caller decides how to interpret business payloads.
-- On `401 Unauthorized`, the SDK drains and closes the response body, refreshes or logs in once, and retries the request once.
+- On `401 Unauthorized`, the SDK drains and closes the response body, refreshes or logs in once, and retries the request once. If the recovery attempt returns a temporary not-ready error, the SDK stops the recovery loop and returns that typed error.
 
 ## Security Rules
 

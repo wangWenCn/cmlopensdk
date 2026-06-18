@@ -150,3 +150,145 @@ func TestRefreshBeforeBusinessCall(t *testing.T) {
 		t.Fatalf("business authorization = %q", businessAuthorization)
 	}
 }
+
+func TestLoginNotReadyReturnsTypedTemporaryError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != DefaultLoginPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":290506,"message":"check not ready","data":null}`))
+	}))
+	defer server.Close()
+
+	client, err := New(Config{
+		AuthBaseURL: server.URL,
+		AppID:       "app",
+		Seckey:      "secret",
+		DomCode:     "open",
+		Nonce: func() (string, error) {
+			return "nonce_fixed", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.Login(context.Background())
+	if err == nil {
+		t.Fatal("Login() error = nil, want not-ready error")
+	}
+	if !IsTemporary(err) || !IsNotReady(err) || CodeOf(err) != CodeCheckNotReady {
+		t.Fatalf("not-ready helpers failed: err=%v temporary=%v notReady=%v code=%d", err, IsTemporary(err), IsNotReady(err), CodeOf(err))
+	}
+}
+
+func TestRefreshNotReadyKeepsStillValidToken(t *testing.T) {
+	const oldToken = "old-token"
+	var refreshCalled bool
+	var loginCalled bool
+	var businessAuthorization string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case DefaultRefreshPath:
+			refreshCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":290506,"message":"check not ready","data":null}`))
+		case DefaultLoginPath:
+			loginCalled = true
+			w.WriteHeader(http.StatusOK)
+		case "/business":
+			businessAuthorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(Config{
+		AuthBaseURL:   server.URL,
+		APIBaseURL:    server.URL,
+		AppID:         "app",
+		Seckey:        "secret",
+		DomCode:       "open",
+		RefreshBefore: time.Minute,
+		Now: func() time.Time {
+			return time.Unix(1000, 0)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetToken(oldToken, 1030)
+
+	if _, err := client.Call(context.Background(), http.MethodPost, "/business", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !refreshCalled {
+		t.Fatal("refresh should be attempted")
+	}
+	if loginCalled {
+		t.Fatal("login should not be called after temporary refresh failure with still-valid token")
+	}
+	if businessAuthorization != "Bearer "+oldToken {
+		t.Fatalf("business authorization = %q", businessAuthorization)
+	}
+}
+
+func TestUnauthorizedRefreshNotReadyReturnsTemporaryWithoutLogin(t *testing.T) {
+	const oldToken = "old-token"
+	var refreshCalled bool
+	var loginCalled bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/business":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`unauthorized`))
+		case DefaultRefreshPath:
+			refreshCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":290506,"message":"check not ready","data":null}`))
+		case DefaultLoginPath:
+			loginCalled = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(Config{
+		AuthBaseURL: server.URL,
+		APIBaseURL:  server.URL,
+		AppID:       "app",
+		Seckey:      "secret",
+		DomCode:     "open",
+		Now: func() time.Time {
+			return time.Unix(1000, 0)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetToken(oldToken, 2000)
+
+	_, err = client.Call(context.Background(), http.MethodPost, "/business", nil)
+	if err == nil {
+		t.Fatal("Call() error = nil, want temporary not-ready")
+	}
+	if !refreshCalled {
+		t.Fatal("refresh should be attempted after 401")
+	}
+	if loginCalled {
+		t.Fatal("login should not be called after temporary refresh failure")
+	}
+	if !IsTemporary(err) || !IsNotReady(err) {
+		t.Fatalf("Call() err = %v, want temporary not-ready", err)
+	}
+}

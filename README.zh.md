@@ -22,6 +22,7 @@ go get github.com/wangWenCn/cmlopensdk
   - `X-Renewed-Token`
   - `X-Renewed-Expires-At`
 - 业务请求遇到 `401 Unauthorized` 后，自动刷新或重新登录并重试一次。
+- 将 RAS/Open API not-ready 响应暴露为可识别的临时错误，调用方可以退避重试，而不是误判为凭证错误。
 
 SDK 不定义具体业务 API。业务请求就是调用你的 Open API 服务暴露出来的普通 HTTP 路径。
 
@@ -217,8 +218,10 @@ nonce
 
 - 登录和刷新接口遇到非 2xx HTTP 状态时返回 error。
 - 标准响应 envelope 中 `code` 非 0 时返回 Go error。
+- RAS/Open API 未就绪错误码 `290506`、`290403`、`290501` 会作为临时错误返回。调用方可用 `IsTemporary(err)` 或 `IsNotReady(err)` 判断是否退避重试、告警，或是否真的要标记凭证无效。
+- 如果刷新接口返回临时 not-ready，而本地缓存 token 仍在已知过期时间内，SDK 会继续使用当前 token 发起业务请求，并把后续刷新交给下一次重试窗口。
 - `Call` 调用业务接口时返回原始 HTTP 状态和响应体，由调用方解释业务 payload。
-- 遇到 `401 Unauthorized` 时，SDK 会关闭原响应体，刷新或重新登录，然后重试一次。
+- 遇到 `401 Unauthorized` 时，SDK 会关闭原响应体，刷新或重新登录，然后重试一次。如果恢复过程返回临时 not-ready，SDK 会停止恢复循环并返回该临时错误。
 
 ## 安全规则
 

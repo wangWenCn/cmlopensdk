@@ -32,6 +32,12 @@ const (
 	PrincipalTypeApp = "app"
 )
 
+const (
+	CodeAuthzNotReady       = 290403
+	CodeEntitlementNotReady = 290501
+	CodeCheckNotReady       = 290506
+)
+
 const defaultMaxResponseBytes int64 = 10 * 1024 * 1024
 
 type Config struct {
@@ -144,6 +150,50 @@ type responseEnvelope struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
+}
+
+type Error struct {
+	StatusCode int
+	Code       int
+	Message    string
+	URL        string
+	Body       []byte
+	Temporary  bool
+}
+
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	message := strings.TrimSpace(e.Message)
+	if message == "" {
+		message = http.StatusText(e.StatusCode)
+	}
+	if e.Code != 0 {
+		return fmt.Sprintf("open api error: status=%d code=%d message=%s", e.StatusCode, e.Code, message)
+	}
+	return fmt.Sprintf("open api request failed: status=%d message=%s", e.StatusCode, message)
+}
+
+func IsTemporary(err error) bool {
+	var sdkErr *Error
+	return errors.As(err, &sdkErr) && sdkErr.Temporary
+}
+
+func IsNotReady(err error) bool {
+	var sdkErr *Error
+	if !errors.As(err, &sdkErr) {
+		return false
+	}
+	return isNotReadyCode(sdkErr.Code)
+}
+
+func CodeOf(err error) int {
+	var sdkErr *Error
+	if !errors.As(err, &sdkErr) {
+		return 0
+	}
+	return sdkErr.Code
 }
 
 func New(config Config) (*Client, error) {
@@ -467,8 +517,11 @@ func (c *Client) do(ctx context.Context, method string, path string, body []byte
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
 		_ = response.Body.Close()
 		if _, _, err := c.RefreshRaw(ctx, traceID); err != nil {
-			if _, _, loginErr := c.LoginRaw(ctx, traceID); loginErr != nil {
+			if IsTemporary(err) {
 				return nil, traceID, err
+			}
+			if _, _, loginErr := c.LoginRaw(ctx, traceID); loginErr != nil {
+				return nil, traceID, loginErr
 			}
 		}
 		return c.do(ctx, method, path, body, options, false)
@@ -535,8 +588,15 @@ func (c *Client) ensureToken(ctx context.Context, traceID string) error {
 		return nil
 	}
 	if _, _, err := c.RefreshRaw(ctx, traceID); err != nil {
-		_, _, loginErr := c.LoginRaw(ctx, traceID)
-		return loginErr
+		if IsTemporary(err) {
+			if c.now().Unix() < expiresAt {
+				return nil
+			}
+			return err
+		}
+		if _, _, loginErr := c.LoginRaw(ctx, traceID); loginErr != nil {
+			return loginErr
+		}
 	}
 	return nil
 }
@@ -581,9 +641,9 @@ func (c *Client) postEnvelope(ctx context.Context, baseURL *url.URL, path string
 		return meta, readErr
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return meta, fmt.Errorf("open api request failed: status=%d body=%s", response.StatusCode, strings.TrimSpace(string(data)))
+		return meta, responseError(meta, data)
 	}
-	if err := decodeEnvelope(data, out); err != nil {
+	if err := decodeEnvelope(data, out, meta); err != nil {
 		return meta, err
 	}
 	return meta, nil
@@ -608,14 +668,13 @@ func requestOptions(opts ...RequestOption) RequestOptions {
 	return options
 }
 
-func decodeEnvelope(data []byte, out any) error {
+func decodeEnvelope(data []byte, out any, meta ResponseMeta) error {
 	if out == nil {
 		return nil
 	}
-	var envelope responseEnvelope
-	if err := json.Unmarshal(data, &envelope); err == nil && (len(envelope.Data) > 0 || envelope.Code != 0) {
+	if envelope, ok := parseEnvelope(data); ok {
 		if envelope.Code != 0 {
-			return fmt.Errorf("open api business error: code=%d message=%s", envelope.Code, strings.TrimSpace(envelope.Message))
+			return envelopeError(meta, data, envelope.Code, envelope.Message)
 		}
 		if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
 			return nil
@@ -623,6 +682,79 @@ func decodeEnvelope(data []byte, out any) error {
 		return json.Unmarshal(envelope.Data, out)
 	}
 	return json.Unmarshal(data, out)
+}
+
+func parseEnvelope(data []byte) (responseEnvelope, bool) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return responseEnvelope{}, false
+	}
+	if _, exists := probe["code"]; !exists {
+		if _, exists = probe["data"]; !exists {
+			if _, exists = probe["message"]; !exists {
+				return responseEnvelope{}, false
+			}
+		}
+	}
+	var envelope responseEnvelope
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return responseEnvelope{}, false
+	}
+	return envelope, true
+}
+
+func responseError(meta ResponseMeta, data []byte) error {
+	if envelope, ok := parseEnvelope(data); ok {
+		return envelopeError(meta, data, envelope.Code, envelope.Message)
+	}
+	message := strings.TrimSpace(string(data))
+	if message == "" {
+		message = http.StatusText(meta.StatusCode)
+	}
+	return &Error{
+		StatusCode: meta.StatusCode,
+		Message:    message,
+		URL:        meta.URL,
+		Body:       append([]byte(nil), data...),
+		Temporary:  isTemporaryStatus(meta.StatusCode),
+	}
+}
+
+func envelopeError(meta ResponseMeta, data []byte, code int, message string) error {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = http.StatusText(meta.StatusCode)
+	}
+	return &Error{
+		StatusCode: meta.StatusCode,
+		Code:       code,
+		Message:    message,
+		URL:        meta.URL,
+		Body:       append([]byte(nil), data...),
+		Temporary:  isTemporaryCode(code) || isTemporaryStatus(meta.StatusCode),
+	}
+}
+
+func isTemporaryCode(code int) bool {
+	return isNotReadyCode(code)
+}
+
+func isNotReadyCode(code int) bool {
+	switch code {
+	case CodeCheckNotReady, CodeAuthzNotReady, CodeEntitlementNotReady:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTemporaryStatus(status int) bool {
+	switch status {
+	case http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
 }
 
 func parseBaseURL(raw string, field string) (*url.URL, error) {
